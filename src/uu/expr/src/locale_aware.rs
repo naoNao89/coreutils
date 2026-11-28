@@ -10,7 +10,7 @@ use uucore::{
     CharByte, IntoCharByteIterator,
     i18n::{
         UEncoding,
-        collator::{AlternateHandling, CollatorOptions, locale_cmp, try_init_collator},
+        collator::{init_locale_collation, locale_cmp},
         get_locale_encoding,
     },
 };
@@ -20,11 +20,7 @@ use crate::syntax_tree::{MaybeNonUtf8Str, MaybeNonUtf8String};
 /// Perform a locale-aware string comparison using the current locale's
 /// collator.
 pub(crate) fn locale_comparison(a: &MaybeNonUtf8Str, b: &MaybeNonUtf8Str) -> Ordering {
-    // Initialize the collator
-    let mut opts = CollatorOptions::default();
-    opts.alternate_handling = Some(AlternateHandling::Shifted); // This is black magic
-    let _ = try_init_collator(opts);
-
+    init_locale_collation();
     locale_cmp(a, b)
 }
 

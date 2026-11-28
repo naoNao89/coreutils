@@ -1891,14 +1891,27 @@ fn emit_debug_warnings(
         show_error!("{}", translate!("sort-warning-failed-to-set-locale"));
     }
 
-    let (locale, encoding) = i18n::get_collating_locale();
-
-    if matches!(encoding, i18n::UEncoding::Utf8) {
-        let locale_as_posix = format!("{}.UTF-8", locale.to_string().replace('-', "_"));
-        show_error!(
-            "{}",
-            translate!("sort-warning-sort-rule", "locale" => locale_as_posix)
-        );
+    // Report the resolved locale name even when its order has a bytewise fast path.
+    #[cfg(target_os = "linux")]
+    let name = {
+        // SAFETY: querying a valid category returns a NUL-terminated name, which
+        // is copied before any subsequent call can change the process locale.
+        let locale = unsafe { libc::setlocale(libc::LC_COLLATE, std::ptr::null()) };
+        if locale.is_null() {
+            None
+        } else {
+            let name = unsafe { std::ffi::CStr::from_ptr(locale) }.to_string_lossy();
+            (!matches!(name.as_ref(), "C" | "POSIX")).then(|| name.into_owned())
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let name = {
+        let (locale, encoding) = i18n::get_collating_locale();
+        matches!(encoding, i18n::UEncoding::Utf8)
+            .then(|| format!("{}.UTF-8", locale.to_string().replace('-', "_")))
+    };
+    if let Some(name) = name {
+        show_error!("{}", translate!("sort-warning-sort-rule", "locale" => name));
     } else {
         show_error!("{}", translate!("sort-warning-simple-byte-comparison"));
     }
@@ -2449,8 +2462,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         emit_debug_warnings(&settings, &global_flags, &legacy_warnings);
     }
 
-    // Initialize locale collation if needed (UTF-8 locales)
-    // This MUST happen before init_precomputed() to avoid the performance regression
+    // Select the collation backend before choosing the comparison fast path.
     #[cfg(feature = "i18n-collator")]
     let needs_locale_collation = i18n::collator::init_locale_collation();
 
@@ -2794,8 +2806,8 @@ pub fn merge_compare<'a>(
 #[inline(never)]
 fn compare_lines_with_collator(a: &Line<'_>, b: &Line<'_>, settings: &GlobalSettings) -> Ordering {
     let mut cmp = locale_cmp(a.line, b.line);
-    if cmp == Ordering::Equal {
-        // Equal keys for inputs like `01` and `0_1`; fall back to (reversed) byte order.
+    if cmp == Ordering::Equal && !i18n::collator::uses_host_collation() {
+        // Host-equal lines stay equal; retain ICU's byte-order tie-break.
         cmp = b.line.cmp(a.line);
     }
     if settings.reverse { cmp.reverse() } else { cmp }
@@ -2822,9 +2834,8 @@ fn compare_by<'a>(
         let a_key = a_line_data.collation_key(a.index);
         let b_key = b_line_data.collation_key(b.index);
         let mut cmp = a_key.cmp(b_key);
-        // If collation keys are equal, fall back to lexicographic comparison
-        // This can be the case for inputs like `01` and `0_1`, which have equal keys
-        if cmp == Ordering::Equal {
+        // Only ICU keys need the existing byte-order tie-break.
+        if cmp == Ordering::Equal && !i18n::collator::uses_host_collation() {
             // Reversing the order to match sort's sorting behaviour
             cmp = b.line.cmp(a.line);
         }
@@ -2980,7 +2991,7 @@ fn compare_by<'a>(
     {
         Ordering::Equal
     } else {
-        a.line.cmp(b.line)
+        last_resort_cmp(a, b)
     };
 
     if global_settings.reverse {
@@ -2988,6 +2999,15 @@ fn compare_by<'a>(
     } else {
         cmp
     }
+}
+
+/// Compare whole lines in host order after all selected keys compare equal.
+fn last_resort_cmp(a: &Line<'_>, b: &Line<'_>) -> Ordering {
+    #[cfg(feature = "i18n-collator")]
+    if i18n::collator::uses_host_collation() {
+        return locale_cmp(a.line, b.line);
+    }
+    a.line.cmp(b.line)
 }
 
 /// Compare two byte slices in ASCII case-insensitive order without allocating.

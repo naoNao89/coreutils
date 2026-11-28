@@ -18,9 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use uucore::diagnostics::OptionValue;
 use uucore::display::Quotable;
 use uucore::error::{FromIo, UError, UResult, USimpleError, UUsageError, set_exit_code};
-use uucore::i18n::collator::{
-    AlternateHandling, CollatorOptions, locale_cmp, should_use_locale_collation, try_init_collator,
-};
+use uucore::i18n::collator::{init_locale_collation, locale_cmp, should_use_locale_collation};
 use uucore::line_ending::LineEnding;
 use uucore::numeric_str_cmp::{NumInfo, NumInfoParseSettings, numeric_str_cmp};
 use uucore::{format_usage, show_error, translate};
@@ -959,9 +957,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
         1,
     )?;
 
-    let mut opts = CollatorOptions::default();
-    opts.alternate_handling = Some(AlternateHandling::Shifted);
-    let _ = try_init_collator(opts);
+    let _ = init_locale_collation();
 
     let settings = parse_settings(&matches, diag_args.as_deref())?;
 
