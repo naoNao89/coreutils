@@ -1683,16 +1683,45 @@ mod expr_arithmetic {
 /// Test that `expr` correctly detects and handles locales
 mod locale_aware {
     use uutests::new_ucmd;
+    #[cfg(target_os = "linux")]
+    use uutests::util::is_locale_available;
 
     #[uutests::wasi_ignore(NoLocaleData)]
     #[test]
     fn test_expr_collating() {
-        for (loc, code, output) in [
+        // `50n` and `-51`: the locale ignores `-` and finds `50n` smaller; the C
+        // locale compares bytes and finds it larger. On Linux the host collates
+        // only when it has the locale's data (musl ships none), otherwise the
+        // codeset-less and unknown names fall back to byte order.
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        let (fr_code, fr_out) = (0, "1\n");
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        let (fr_code, fr_out) = if is_locale_available("fr_FR.UTF-8") {
+            (1, "0\n")
+        } else {
+            (0, "1\n")
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (fr_code, fr_out) = (1, "0\n");
+
+        #[cfg(all(target_os = "linux", target_env = "musl"))]
+        let (us_code, us_out) = (0, "1\n");
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        let (us_code, us_out) = if is_locale_available("en_US") {
+            (1, "0\n")
+        } else {
+            (0, "1\n")
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (us_code, us_out) = (0, "1\n");
+
+        let cases = [
             ("C", 0, "1\n"),
-            ("fr_FR.UTF-8", 1, "0\n"),
-            ("fr_FR.utf-8", 1, "0\n"),
-            ("en_US", 1, "0\n"),
-        ] {
+            ("fr_FR.UTF-8", fr_code, fr_out),
+            ("fr_FR.utf-8", fr_code, fr_out),
+            ("en_US", us_code, us_out),
+        ];
+        for (loc, code, output) in cases {
             new_ucmd!()
                 .args(&["50n", ">", "-51"])
                 .env("LC_ALL", loc)
@@ -1700,6 +1729,38 @@ mod locale_aware {
                 .code_is(code)
                 .stdout_only(output);
         }
+
+        // Issue #16690: a bare, codeset-less name the host knows is collated by
+        // the host, like GNU. musl ships no collation data, so it compares
+        // bytes whatever the name is.
+        #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+        if is_locale_available("fa_IR") {
+            new_ucmd!()
+                .args(&["50n", ">", "-51"])
+                .env("LC_ALL", "fa_IR")
+                .run()
+                .code_is(1)
+                .stdout_only("0\n");
+        }
+        // A name the host does not know falls back to byte order on Linux.
+        #[cfg(target_os = "linux")]
+        if !is_locale_available("zz_ZZ.UTF-8") {
+            new_ucmd!()
+                .args(&["50n", ">", "-51"])
+                .env("LC_ALL", "zz_ZZ.UTF-8")
+                .run()
+                .code_is(0)
+                .stdout_only("1\n");
+        }
+        // Issue #16690: punctuation is no longer ignored; `a!` sorts before `a?`
+        // where the ICU/Tertiary default used to report equality.
+        #[cfg(target_os = "linux")]
+        new_ucmd!()
+            .args(&["a!", "<", "a?"])
+            .env("LC_ALL", "en_US.UTF-8")
+            .run()
+            .code_is(0)
+            .stdout_only("1\n");
     }
 }
 

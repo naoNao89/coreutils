@@ -906,20 +906,80 @@ fn join_emoji_delim_inner_key() {
 #[cfg(unix)]
 #[test]
 fn test_locale_collation() {
+    // The collation puts `abc:d` before `ab:d`; on Linux the host needs the
+    // locale's data and byte order (which reverses them) applies otherwise.
+    let locale = "en_US.UTF-8";
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    let collating = false;
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    let collating = is_locale_available(locale);
+    #[cfg(not(target_os = "linux"))]
+    let collating = true;
+
     let ts = TestScenario::new(util_name!());
     let at = &ts.fixtures;
 
-    at.write("f1.sorted", "abc:d 2\nab:d  1\n");
-    at.write("f2.sorted", "abc:d y\nab:d  x\n");
+    let (f1, f2) = if collating {
+        ("abc:d 2\nab:d  1\n", "abc:d y\nab:d  x\n")
+    } else {
+        ("ab:d  1\nabc:d 2\n", "ab:d  x\nabc:d y\n")
+    };
+    at.write("f1.sorted", f1);
+    at.write("f2.sorted", f2);
 
     ts.ucmd()
-        .env("LC_ALL", "en_US.UTF-8")
+        .env("LC_ALL", locale)
         .arg("--check-order")
         .arg("f1.sorted")
         .arg("f2.sorted")
         .succeeds()
         .stdout_contains("abc:d 2 y")
         .stdout_contains("ab:d 1 x");
+
+    // Issue #16690: an installed bare alias resolves against the host data.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if is_locale_available("fa_IR") {
+        at.write("fa1.sorted", "abc:d 2\nab:d  1\n");
+        at.write("fa2.sorted", "abc:d y\nab:d  x\n");
+        ts.ucmd()
+            .env("LC_ALL", "fa_IR")
+            .arg("--check-order")
+            .arg("fa1.sorted")
+            .arg("fa2.sorted")
+            .succeeds()
+            .stdout_contains("abc:d 2 y")
+            .stdout_contains("ab:d 1 x");
+    }
+
+    // A locale the host lacks falls back to byte order, so the byte-sorted pair
+    // is the one that checks out.
+    #[cfg(target_os = "linux")]
+    if !is_locale_available("zz_ZZ.UTF-8") {
+        at.write("zz1.sorted", "ab:d  1\nabc:d 2\n");
+        at.write("zz2.sorted", "ab:d  x\nabc:d y\n");
+        ts.ucmd()
+            .env("LC_ALL", "zz_ZZ.UTF-8")
+            .arg("--check-order")
+            .arg("zz1.sorted")
+            .arg("zz2.sorted")
+            .succeeds()
+            .stdout_contains("abc:d 2 y")
+            .stdout_contains("ab:d 1 x");
+    }
+
+    // Issue #16690: punctuation distinguishes join keys, so `a!` pairs with
+    // `a!` instead of cross-pairing with `a?`; the ICU/Tertiary default made the
+    // two equal.
+    #[cfg(target_os = "linux")]
+    {
+        at.write("p1.sorted", "a!:A1\na?:A2\n");
+        at.write("p2.sorted", "a!:B1\na?:B2\n");
+        ts.ucmd()
+            .env("LC_ALL", locale)
+            .args(&["-t:", "p1.sorted", "p2.sorted"])
+            .succeeds()
+            .stdout_only("a!:A1:B1\na?:A2:B2\n");
+    }
 }
 
 #[uutests::wasi_ignore(Usize32BitOverflow)]

@@ -7,7 +7,7 @@
 
 use rstest::rstest;
 use uutests::util::TestScenario;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use uutests::util::is_locale_available;
 use uutests::{new_ucmd, util_name};
 
@@ -810,12 +810,20 @@ fn test_locale_collation() {
     // In a UTF-8 locale the collation puts `a1` before `a-b` and the byte order
     // puts them the other way round. Reading a file `sort` produced with a byte
     // comparison rejects it as unsorted and drops the line the two files share.
+    // On Linux the host collates only when it has the locale's data; without it
+    // (and on musl, which ships none) the comparison is byte order, as in C.
     let locale = "en_US.UTF-8";
-    if !is_locale_available(locale) {
-        return;
-    }
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    let collating = false;
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    let collating = is_locale_available(locale);
+    #[cfg(not(target_os = "linux"))]
+    let collating = true;
+
     let scene = TestScenario::new(util_name!());
-    scene.fixtures.write("f1", "a1\na-b\n");
+    scene
+        .fixtures
+        .write("f1", if collating { "a1\na-b\n" } else { "a-b\na1\n" });
     scene.fixtures.write("f2", "a-b\n");
 
     scene
@@ -831,6 +839,60 @@ fn test_locale_collation() {
         .args(&["-23", "f1", "f2"])
         .succeeds()
         .stdout_only("a1\n");
+
+    // Issue #16690: on Linux the codeset-less name reaches the host unchanged,
+    // so an installed bare alias collates like its full name...
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if is_locale_available("fa_IR") {
+        scene.fixtures.write("fa1", "a1\na-b\n");
+        scene.fixtures.write("fa2", "a-b\n");
+        scene
+            .ucmd()
+            .env("LC_ALL", "fa_IR")
+            .args(&["-12", "fa1", "fa2"])
+            .succeeds()
+            .stdout_only("a-b\n");
+        scene
+            .ucmd()
+            .env("LC_ALL", "fa_IR")
+            .args(&["-23", "fa1", "fa2"])
+            .succeeds()
+            .stdout_only("a1\n");
+    }
+
+    // ...while a name the host does not know falls back to byte order, as GNU
+    // does in the C locale.
+    #[cfg(target_os = "linux")]
+    if !is_locale_available("zz_ZZ.UTF-8") {
+        scene.fixtures.write("zz1", "a-b\na1\n");
+        scene.fixtures.write("zz2", "a-b\n");
+        scene
+            .ucmd()
+            .env("LC_ALL", "zz_ZZ.UTF-8")
+            .args(&["-12", "zz1", "zz2"])
+            .succeeds()
+            .stdout_only("a-b\n");
+        scene
+            .ucmd()
+            .env("LC_ALL", "zz_ZZ.UTF-8")
+            .args(&["-23", "zz1", "zz2"])
+            .succeeds()
+            .stdout_only("a1\n");
+    }
+
+    // Issue #16690: punctuation is no longer ignored, so `a!` and `a?` are not
+    // the same line; the ICU/Tertiary default used to make them common.
+    #[cfg(target_os = "linux")]
+    {
+        scene.fixtures.write("p1", "a!\n");
+        scene.fixtures.write("p2", "a?\n");
+        scene
+            .ucmd()
+            .env("LC_ALL", locale)
+            .args(&["p1", "p2"])
+            .succeeds()
+            .stdout_only("a!\n\ta?\n");
+    }
 }
 
 #[test]

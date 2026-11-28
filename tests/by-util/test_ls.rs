@@ -32,6 +32,8 @@ use uutests::unwrap_or_return;
 use uutests::util::TestScenario;
 #[cfg(any(unix, feature = "selinux"))]
 use uutests::util::expected_result;
+#[cfg(unix)]
+use uutests::util::is_locale_available;
 use uutests::{at_and_ucmd, path, util_name};
 
 const LONG_ARGS: &[&str] = &[
@@ -2225,13 +2227,51 @@ fn test_ls_sort_dot_first_utf8_locale() {
     at.touch("bar");
     at.touch("foo");
 
+    // musl has no collation data, so its host collation is byte order, which
+    // puts '#asdf' before '.', as the C locale does; a glibc host without the
+    // locale's data behaves the same way.
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    let expected = "#asdf\n.\n..\nbar\nfoo\n";
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    let expected = if is_locale_available("en_US.UTF-8") {
+        ".\n..\n#asdf\nbar\nfoo\n"
+    } else {
+        "#asdf\n.\n..\nbar\nfoo\n"
+    };
+    #[cfg(not(target_os = "linux"))]
+    let expected = ".\n..\n#asdf\nbar\nfoo\n";
+
     scene
         .ucmd()
         .env("LANG", "en_US.UTF-8")
         .env("LC_ALL", "en_US.UTF-8")
         .arg("-1a")
         .succeeds()
-        .stdout_is(".\n..\n#asdf\nbar\nfoo\n");
+        .stdout_is(expected);
+
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    {
+        // Issue #16690: an installed bare alias picks up the host collation...
+        if is_locale_available("fa_IR") {
+            scene
+                .ucmd()
+                .env("LANG", "fa_IR")
+                .env("LC_ALL", "fa_IR")
+                .arg("-1a")
+                .succeeds()
+                .stdout_is(".\n..\n#asdf\nbar\nfoo\n");
+        }
+        // ...while a name the host does not know falls back to byte order.
+        if !is_locale_available("zz_ZZ.UTF-8") {
+            scene
+                .ucmd()
+                .env("LANG", "zz_ZZ.UTF-8")
+                .env("LC_ALL", "zz_ZZ.UTF-8")
+                .arg("-1a")
+                .succeeds()
+                .stdout_is("#asdf\n.\n..\nbar\nfoo\n");
+        }
+    }
 }
 
 #[test]
@@ -2698,17 +2738,21 @@ fn test_ls_order_time_breaks_ties_by_name() {
 
     // The tie is broken with the same order the name sort uses, so a UTF-8
     // locale puts `alpha` before `Mike` where the C locale does the reverse.
+    // musl's host collation is byte order, which agrees with the C locale.
     #[cfg(unix)]
     {
-        use uutests::util::is_locale_available;
         let locale = "en_US.UTF-8";
         if is_locale_available(locale) {
+            #[cfg(all(target_os = "linux", target_env = "musl"))]
+            let expected = "Mike\nalpha\nbravo\nzulu\n";
+            #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+            let expected = "alpha\nbravo\nMike\nzulu\n";
             scene
                 .ucmd()
                 .env("LC_ALL", locale)
                 .arg("-t")
                 .succeeds()
-                .stdout_only("alpha\nbravo\nMike\nzulu\n");
+                .stdout_only(expected);
         }
     }
 }

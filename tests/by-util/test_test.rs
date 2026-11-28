@@ -6,6 +6,8 @@
 // spell-checker:ignore (words) egid euid icacls pseudofloat boolop BOOLOP
 
 use uutests::util::TestScenario;
+#[cfg(target_os = "linux")]
+use uutests::util::is_locale_available;
 use uutests::{at_and_ucmd, new_ucmd, util_name};
 
 #[test]
@@ -1383,6 +1385,35 @@ fn test_string_lt_gt_operator() {
         .args(&["", ">", ""])
         .fails_with_code(1)
         .no_output();
+
+    // Issue #16690: on Linux the host collation puts `a1` before `a-b`, while
+    // byte order (the C locale, and a locale the host lacks) reverses them.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    {
+        if is_locale_available("fa_IR") {
+            new_ucmd!()
+                .env("LC_ALL", "fa_IR")
+                .args(&["a1", "<", "a-b"])
+                .succeeds()
+                .no_output();
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !is_locale_available("zz_ZZ.UTF-8") {
+            new_ucmd!()
+                .env("LC_ALL", "zz_ZZ.UTF-8")
+                .args(&["a1", "<", "a-b"])
+                .fails_with_code(1)
+                .no_output();
+        }
+        // Punctuation is not ignored: `a!` sorts before `a?`.
+        new_ucmd!()
+            .env("LC_ALL", "en_US.UTF-8")
+            .args(&["a!", "<", "a?"])
+            .succeeds()
+            .no_output();
+    }
 }
 
 #[test]

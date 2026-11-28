@@ -3964,15 +3964,24 @@ fn test_locale_collation_utf8() {
 #[test]
 #[uutests::wasi_ignore(NoLocaleData)]
 fn test_locale_interleaved_en_us_utf8() {
-    // Test case for issue: locale-based collation support
-    // In en_US.UTF-8, lowercase and uppercase letters should interleave
-    // Expected: a, A, b, B (locale-aware)
-    // Not: A, B, a, b (ASCII byte order)
+    // Locale collation interleaves case pairs; a byte-comparing backend puts
+    // the whole uppercase run first. That is musl (no locale data) and a glibc
+    // host whose en_US.UTF-8 was never generated, so the expectation follows
+    // the backend the host actually resolves instead of skipping the case.
+    #[cfg(target_os = "linux")]
+    let byte_order = cfg!(target_env = "musl") || !is_locale_available("en_US.UTF-8");
+    #[cfg(not(target_os = "linux"))]
+    let byte_order = false;
+    let expected = if byte_order {
+        "A\nB\na\nb\n"
+    } else {
+        "a\nA\nb\nB\n"
+    };
     new_ucmd!()
         .env("LC_ALL", "en_US.UTF-8")
         .pipe_in("a\nA\nb\nB\n")
         .succeeds()
-        .stdout_is("a\nA\nb\nB\n");
+        .stdout_is(expected);
 }
 
 #[test]
@@ -3998,11 +4007,7 @@ fn test_locale_posix_byte_order() {
 
 #[test]
 fn test_locale_with_ignore_case_flag() {
-    // When -f (ignore case) is used, the comparison uses custom_str_cmp
-    // which converts to uppercase for comparison. With -f flag, all letters
-    // are treated as equivalent regardless of case, so original order is preserved
-    // for equal keys (stable sort behavior within equal elements).
-    // Note: This may differ slightly from GNU in tie-breaking behavior.
+    // Case folding groups each letter regardless of backend.
     let result = new_ucmd!()
         .env("LC_ALL", "en_US.UTF-8")
         .arg("-f")
@@ -4032,6 +4037,20 @@ fn test_locale_with_ignore_case_flag() {
             .all(|&a| b_positions.iter().all(|&b| a < b)),
         "All 'a'/'A' should come before 'b'/'B' with -f flag"
     );
+
+    // Issue #16690: `-f` makes `a`/`A` and `b`/`B` compare equal, so the whole
+    // line's last resort decides their order; the host collation puts `a` before
+    // `A` (GNU agrees), while musl's byte last resort puts the uppercase letter
+    // first. ICU reverses the pair, so the strict order is asserted only on
+    // Linux; the grouping assertion above holds on every backend.
+    #[cfg(target_os = "linux")]
+    let byte_order = cfg!(target_env = "musl") || !is_locale_available("en_US.UTF-8");
+    #[cfg(target_os = "linux")]
+    result.stdout_is(if byte_order {
+        "A\na\nB\nb\n"
+    } else {
+        "a\nA\nb\nB\n"
+    });
 }
 
 #[test]
@@ -4042,11 +4061,24 @@ fn test_locale_complex_utf8_sorting() {
     // Locale collation is case-insensitive by default, with lowercase < uppercase for same base letter
     let input = "zebra\nApple\napple\nBanana\nbanana\nZebra\n";
 
+    // glibc/ICU interleave each case pair with the lowercase first; a
+    // byte-comparing backend (musl, or a glibc host without the locale's data)
+    // puts the whole uppercase run first.
+    #[cfg(target_os = "linux")]
+    let byte_order = cfg!(target_env = "musl") || !is_locale_available("en_US.UTF-8");
+    #[cfg(not(target_os = "linux"))]
+    let byte_order = false;
+    let expected = if byte_order {
+        "Apple\nBanana\nZebra\napple\nbanana\nzebra\n"
+    } else {
+        "apple\nApple\nbanana\nBanana\nzebra\nZebra\n"
+    };
+
     new_ucmd!()
         .env("LC_ALL", "en_US.UTF-8")
         .pipe_in(input)
         .succeeds()
-        .stdout_is("apple\nApple\nbanana\nBanana\nzebra\nZebra\n");
+        .stdout_is(expected);
 }
 
 #[test]
@@ -4057,17 +4089,57 @@ fn test_locale_posix_sort_debug_message() {
         .pipe_in("a\nA\nb\nB\n")
         .succeeds()
         .stderr_contains("text ordering performed using simple byte comparison");
+
+    #[cfg(target_os = "linux")]
+    {
+        let expected = if cfg!(target_env = "musl") || !is_locale_available("C.UTF-8") {
+            "text ordering performed using simple byte comparison"
+        } else {
+            "text ordering performed using ‘C.UTF-8’ sorting rules"
+        };
+        new_ucmd!()
+            .env("LC_ALL", "C.UTF-8")
+            .arg("--debug")
+            .pipe_in("a\nA\n")
+            .succeeds()
+            .stderr_contains(expected);
+    }
 }
 
 #[test]
 #[uutests::wasi_ignore(NoLocaleData)]
 fn test_locale_utf8_sort_debug_message() {
-    new_ucmd!()
+    // Diagnostics name the resolved locale; its collation can still be byte
+    // order, as on musl even when a non-C name is accepted.
+    let result = new_ucmd!()
         .env("LC_ALL", "en_US.UTF-8")
         .arg("--debug")
         .pipe_in("a\nA\nb\nB\n")
-        .succeeds()
-        .stderr_contains("text ordering performed using ‘en_US.UTF-8’ sorting rules");
+        .succeeds();
+
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    result.stderr_contains("text ordering performed using ‘en_US.UTF-8’ sorting rules");
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if is_locale_available("en_US.UTF-8") {
+        result.stderr_contains("text ordering performed using ‘en_US.UTF-8’ sorting rules");
+    } else {
+        result.stderr_contains("text ordering performed using simple byte comparison");
+    }
+    #[cfg(not(target_os = "linux"))]
+    result.stderr_contains("text ordering performed using ‘en_US.UTF-8’ sorting rules");
+
+    // A bare name without a codeset suffix is no longer forced to byte
+    // comparison: glibc resolves `fa_IR`, and the rule message names the locale
+    // exactly as it appears in the environment, like GNU.
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    if is_locale_available("fa_IR") {
+        new_ucmd!()
+            .env("LC_ALL", "fa_IR")
+            .arg("--debug")
+            .pipe_in("a\nA\nb\nB\n")
+            .succeeds()
+            .stderr_contains("text ordering performed using ‘fa_IR’ sorting rules");
+    }
 }
 
 #[test]
@@ -4079,10 +4151,35 @@ fn test_failed_to_set_locale_debug_message() {
         .pipe_in("a\nA\nb\nB\n")
         .succeeds();
 
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    result.stderr_contains("text ordering performed using ‘not-valid-locale’ sorting rules");
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
     result.stderr_contains("text ordering performed using simple byte comparison");
 
     #[cfg(all(target_os = "linux", target_env = "gnu", not(wasi_runner)))]
     result.stderr_contains("failed to set locale");
+
+    // A name that merely looks like a UTF-8 locale is still resolved by the
+    // host on Linux, so an unknown one degrades to byte comparison instead of
+    // being answered from ICU (issue #16690).
+    #[cfg(target_os = "linux")]
+    {
+        let result = new_ucmd!()
+            .env("LC_ALL", "zz_ZZ.UTF-8")
+            .arg("--debug")
+            .pipe_in("a\nA\nb\nB\n")
+            .succeeds();
+
+        let expected = if cfg!(target_env = "musl") {
+            "text ordering performed using ‘zz_ZZ.UTF-8’ sorting rules"
+        } else {
+            "text ordering performed using simple byte comparison"
+        };
+        result.stderr_contains(expected);
+
+        #[cfg(all(target_env = "gnu", not(wasi_runner)))]
+        result.stderr_contains("failed to set locale");
+    }
 }
 
 #[test]
@@ -4117,9 +4214,21 @@ fn test_empty_input_empty_output() {
 #[test]
 #[uutests::wasi_ignore(NoLocaleData)]
 fn test_consistent_sorting_with_i18n_collate() {
-    // Regression test for issue #11980
-    // Lexicographic fallback sorting for equal sorting keys for 01 and 0_1
-    let expected_output = "0_1\n0_1\n01\n01\n02\n02\n";
+    // Regression test for issue #11980. In en_US.UTF-8 on glibc the host
+    // collation orders `0_1` before `01` (their keys differ: `_` carries a
+    // punctuation weight at the last level), so that expectation is the host
+    // contract rather than the byte order the C locale uses. A byte-comparing
+    // backend (musl, or a glibc host without the locale's data) puts `01` first
+    // like the C locale.
+    #[cfg(target_os = "linux")]
+    let byte_order = cfg!(target_env = "musl") || !is_locale_available("en_US.UTF-8");
+    #[cfg(not(target_os = "linux"))]
+    let byte_order = false;
+    let expected_output = if byte_order {
+        "01\n01\n02\n02\n0_1\n0_1\n"
+    } else {
+        "0_1\n0_1\n01\n01\n02\n02\n"
+    };
     new_ucmd!()
         .env("LC_ALL", "en_US.UTF-8")
         .arg("fix_i18n_collate_inconsistency_1.txt")
@@ -4138,34 +4247,57 @@ fn test_consistent_sorting_with_i18n_collate() {
 
 #[test]
 fn test_merge_locale_collation() {
-    // `sort -m` compares lines lazily with the collator instead of precomputed
-    // sort keys; the result must match what a full sort produces.
+    // Every input is sorted under the active collation, so merging must equal a
+    // full sort of the same input. A byte-comparing backend (musl, or a glibc
+    // host without the locale's data) is byte order (`01` before `0_1`,
+    // uppercase before lowercase), the reverse of glibc/ICU, so fixtures and
+    // expectations are chosen by the resolved backend.
+    #[cfg(target_os = "linux")]
+    let byte_order = cfg!(target_env = "musl") || !is_locale_available("en_US.UTF-8");
+    #[cfg(not(target_os = "linux"))]
+    let byte_order = false;
     let ts = TestScenario::new("sort");
-    ts.fixtures
-        .write("a.txt", "0_1\n01\napple\nbanana\nzebra\n");
-    ts.fixtures
-        .write("b.txt", "0_1\n01\nApple\nBanana\nZebra\n");
-    ts.fixtures
-        .write("single.txt", "apple\nApple\nbanana\nBanana\n");
-    ts.fixtures
-        .write("rev_a.txt", "zebra\nbanana\napple\n01\n0_1\n");
-    ts.fixtures
-        .write("rev_b.txt", "Zebra\nBanana\nApple\n01\n0_1\n");
+    let (a, b, single, rev_a, rev_b) = if byte_order {
+        (
+            "01\n0_1\napple\nbanana\nzebra\n",
+            "01\n0_1\nApple\nBanana\nZebra\n",
+            "Apple\nBanana\napple\nbanana\n",
+            "zebra\nbanana\napple\n0_1\n01\n",
+            "Zebra\nBanana\nApple\n0_1\n01\n",
+        )
+    } else {
+        (
+            "0_1\n01\napple\nbanana\nzebra\n",
+            "0_1\n01\nApple\nBanana\nZebra\n",
+            "apple\nApple\nbanana\nBanana\n",
+            "zebra\nbanana\napple\n01\n0_1\n",
+            "Zebra\nBanana\nApple\n01\n0_1\n",
+        )
+    };
+    ts.fixtures.write("a.txt", a);
+    ts.fixtures.write("b.txt", b);
+    ts.fixtures.write("single.txt", single);
+    ts.fixtures.write("rev_a.txt", rev_a);
+    ts.fixtures.write("rev_b.txt", rev_b);
 
-    let cases: [(&[&str], &str); 4] = [
+    let (merged, unique, reverse) = if byte_order {
         (
-            &["-m", "a.txt", "b.txt"],
+            "01\n01\n0_1\n0_1\nApple\nBanana\nZebra\napple\nbanana\nzebra\n",
+            "01\n0_1\nApple\nBanana\nZebra\napple\nbanana\nzebra\n",
+            "zebra\nbanana\napple\nZebra\nBanana\nApple\n0_1\n0_1\n01\n01\n",
+        )
+    } else {
+        (
             "0_1\n0_1\n01\n01\napple\nApple\nbanana\nBanana\nzebra\nZebra\n",
-        ),
-        (
-            &["-m", "-u", "a.txt", "b.txt"],
             "0_1\n01\napple\nApple\nbanana\nBanana\nzebra\nZebra\n",
-        ),
-        (&["-m", "single.txt"], "apple\nApple\nbanana\nBanana\n"),
-        (
-            &["-m", "-r", "rev_a.txt", "rev_b.txt"],
             "Zebra\nzebra\nBanana\nbanana\nApple\napple\n01\n01\n0_1\n0_1\n",
-        ),
+        )
+    };
+    let cases: [(&[&str], &str); 4] = [
+        (&["-m", "a.txt", "b.txt"], merged),
+        (&["-m", "-u", "a.txt", "b.txt"], unique),
+        (&["-m", "single.txt"], single),
+        (&["-m", "-r", "rev_a.txt", "rev_b.txt"], reverse),
     ];
     for (args, expected) in cases {
         ts.ucmd()
@@ -4181,7 +4313,32 @@ fn test_merge_locale_collation() {
             .succeeds()
             .stdout_is(expected);
     }
+
+    // Issue #16690: the merge path compares with the collator lazily, so it must
+    // reproduce the host's among-punctuation order too. The two runs interleave,
+    // so the order only comes out right if the merge comparator is the host one;
+    // host-only, like the `HOST_ROWS` rows of `test_sort_locale_punctuation`.
+    #[cfg(target_os = "linux")]
+    {
+        ts.fixtures.write("punct_a.txt", "a!\na-\n");
+        ts.fixtures.write("punct_b.txt", "a'\na.\n");
+        ts.ucmd()
+            .env("LC_ALL", "en_US.UTF-8")
+            .args(&["-m", "punct_a.txt", "punct_b.txt"])
+            .succeeds()
+            .stdout_is("a!\na'\na-\na.\n");
+    }
 }
+
+/// Runs for the issue #16690 rows of `test_sort_locale_punctuation`. Those rows
+/// hold only where the host collation backend is compiled in (Linux) - glibc's
+/// table and musl's byte order agree on this punctuation order; the empty slice
+/// elsewhere makes them assert nothing there. The extra `-k1,1` run makes the
+/// keyed comparison path assert the same host order as the whole-line path.
+#[cfg(target_os = "linux")]
+const HOST_ROWS: &[(&str, &[&str])] = &[("en_US.UTF-8", &[]), ("en_US.UTF-8", &["-k1,1"])];
+#[cfg(not(target_os = "linux"))]
+const HOST_ROWS: &[(&str, &[&str])] = &[];
 
 #[test]
 fn test_sort_locale_punctuation() {
@@ -4190,6 +4347,11 @@ fn test_sort_locale_punctuation() {
     // merged by -u. This holds across the plain, explicit-key and stable paths,
     // and in both locales. The wildcard-domain case comes from dehydrated, which
     // relied on -u keeping a `*.domain.com` alias distinct from the bare domain.
+    //
+    // The `HOST_ROWS` rows pin issue #16690: for punctuation the order is the
+    // host's (`a!` first, `a_` last; glibc's table and musl's byte order agree)
+    // while ICU orders the same characters differently, so they are only
+    // asserted where the host backend is active.
     // (input, expected, [(locale, args)...])
     let cases = [
         (
@@ -4212,6 +4374,12 @@ fn test_sort_locale_punctuation() {
             "*.domain.com\ndomain.com\n",
             &[("en_US.UTF-8", &["-u"][..]), ("C", &["-u"][..])][..],
         ),
+        ("a.\na'\na-\n", "a'\na-\na.\n", HOST_ROWS),
+        (
+            "a_\na?\na;\na:\na/\na.\na-\na,\na'\na!\n",
+            "a!\na'\na,\na-\na.\na/\na:\na;\na?\na_\n",
+            HOST_ROWS,
+        ),
     ];
 
     for (input, expected, runs) in cases {
@@ -4224,15 +4392,122 @@ fn test_sort_locale_punctuation() {
                 .stdout_is(expected);
         }
     }
+
+    // Lines with tied keys need raw bytes, so they are not `&str` rows. For
+    // glibc 0xc3 and 0xff are a single collation element, so `-u` keeps one
+    // line; musl's byte collation keeps both, because they are two distinct
+    // bytes already in ascending order. `-c` accepts the pair either way.
+    #[cfg(target_os = "linux")]
+    {
+        let unique: &[u8] = if cfg!(target_env = "musl") || !is_locale_available("en_US.UTF-8") {
+            b"\xc3\n\xff\n"
+        } else {
+            b"\xc3\n"
+        };
+        new_ucmd!()
+            .env("LC_ALL", "en_US.UTF-8")
+            .arg("-u")
+            .pipe_in(&b"\xc3\n\xff\n"[..])
+            .succeeds()
+            .stdout_only_bytes(unique);
+        new_ucmd!()
+            .env("LC_ALL", "en_US.UTF-8")
+            .arg("-c")
+            .pipe_in(&b"\xc3\n\xff\n"[..])
+            .succeeds()
+            .stdout_only_bytes(b"");
+
+        // `-c` accepts exactly the host's among-punctuation order and rejects
+        // its reverse, so the check path is gated on the same host backend as
+        // the rows above.
+        new_ucmd!()
+            .env("LC_ALL", "en_US.UTF-8")
+            .arg("-c")
+            .pipe_in("a!\na'\na,\na-\na.\na/\na:\na;\na?\na_\n")
+            .succeeds()
+            .stdout_only("");
+        new_ucmd!()
+            .env("LC_ALL", "en_US.UTF-8")
+            .arg("-c")
+            .pipe_in("a_\na?\na;\na:\na/\na.\na-\na,\na'\na!\n")
+            .fails();
+    }
+
+    // Issue #16690: the locale name must be handed to the host before any ICU
+    // fallback. The bare `fa_IR` alias resolves on a glibc host, whose collation
+    // puts `a` before `A`, while an unknown name such as `zz_ZZ.UTF-8` has no
+    // data and degrades to raw bytes (`A` first, like the `C` locale) instead of
+    // being answered from ICU. The expectation follows what the host resolves.
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    let fa_ir_host_order = false; // musl has no collation data, it compares bytes
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    let fa_ir_host_order = is_locale_available("fa_IR");
+    #[cfg(target_os = "linux")]
+    for (locale, host_order) in [("fa_IR", fa_ir_host_order), ("zz_ZZ.UTF-8", false)] {
+        let expected = if host_order { "a\nA\nz\n" } else { "A\na\nz\n" };
+        new_ucmd!()
+            .env("LC_ALL", locale)
+            .pipe_in("z\na\nA\n")
+            .succeeds()
+            .stdout_is(expected);
+    }
+
+    // Issue #16690: sorting is not the only consumer of the collation. `comm`
+    // and `join` re-check the order of their inputs, and `join` matches on the
+    // collator's order, so a backend that collapsed the punctuation keys at the
+    // primary level would make `join` emit a 3x3 cross product instead of one
+    // line per key. The order is the same for every name the host resolves
+    // (`en_US.UTF-8`, the bare `fa_IR` alias) and for the ones it rejects
+    // (`zz_ZZ.UTF-8`, `C`), which compare bytes, so the pipeline holds on both
+    // Linux backends whichever the host knows.
+    #[cfg(all(target_os = "linux", any(feature = "comm", feature = "join")))]
+    {
+        let ts = TestScenario::new("sort");
+        let expected = "a'\na-\na.\n";
+        ts.fixtures.write("input.txt", "a.\na'\na-\n");
+
+        for locale in ["en_US.UTF-8", "fa_IR", "zz_ZZ.UTF-8", "C"] {
+            // Each locale's own `sort` output is the pipeline input, and every
+            // name used here resolves to the same known punctuation order.
+            let result = ts.ucmd().env("LC_ALL", locale).arg("input.txt").succeeds();
+            result.stdout_is(expected);
+            ts.fixtures.write("sorted.txt", result.stdout_str());
+
+            #[cfg(feature = "comm")]
+            ts.ccmd("comm")
+                .env("LC_ALL", locale)
+                .args(&["--check-order", "-12", "sorted.txt", "sorted.txt"])
+                .succeeds()
+                .stdout_only(expected);
+            #[cfg(feature = "join")]
+            ts.ccmd("join")
+                .env("LC_ALL", locale)
+                .args(&["--check-order", "sorted.txt", "sorted.txt"])
+                .succeeds()
+                .stdout_only(expected);
+        }
+    }
 }
 
 #[test]
 fn test_locale_empty_env_vars_hungarian_lc_collate() {
     // Regression test for issue #11136
     let input = "gx\ngy\ngz\n";
+    let hungarian = "hu_HU.UTF-8";
+    // Hungarian collation places gz before gy. A host without the locale's data
+    // (musl always; glibc when hu_HU was not generated) compares raw bytes
+    // instead, so the expectation follows what the host can actually resolve.
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    let output = "gx\ngy\ngz\n";
+    #[cfg(all(target_os = "linux", not(target_env = "musl")))]
+    let output = if is_locale_available(hungarian) {
+        "gx\ngz\ngy\n"
+    } else {
+        "gx\ngy\ngz\n"
+    };
+    #[cfg(not(target_os = "linux"))]
     let output = "gx\ngz\ngy\n";
 
-    let hungarian = "hu_HU.UTF-8";
     let env_vars_combos = [
         vec![("LC_ALL", ""), ("LC_COLLATE", hungarian)],
         vec![("LC_ALL", ""), ("LANG", hungarian)],
